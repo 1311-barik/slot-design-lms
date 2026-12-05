@@ -1,8 +1,8 @@
 import type { AssignmentSpec } from './contract';
-// Названия — из английской программы для участников (igaming-course-programme-participants-en.docx).
+// Названия основаны на английской программе для участников; модуль 4 переименован для LMS.
 export const modules = [
   'Orientation and preparation', 'Anatomy of a Hit', 'AI in Slot Design',
-  'Player Psychology and Session Design', 'Advanced Maths and Feature Economics', 'Events and Meta Game',
+  'Player Psychology and Session Design', 'Math in iGaming: The Designer’s View', 'Events and Meta Game',
   'Crash Test', 'Final Pitch',
 ];
 // Состав частей — по §4 ТЗ v0.4. Порядок внутри модуля задаёт поле order.
