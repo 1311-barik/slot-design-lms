@@ -23,3 +23,4 @@ done
 QA_ORIGIN="$APP_ORIGIN" node --import tsx tests/persistent-links.integration.ts
 QA_ORIGIN="$APP_ORIGIN" node --import tsx tests/early-commencement.integration.ts
 QA_ORIGIN="$APP_ORIGIN" node --import tsx tests/student-preview.integration.ts
+node --import tsx tests/second-factor.integration.ts

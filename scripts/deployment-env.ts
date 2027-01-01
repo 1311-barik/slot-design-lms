@@ -26,6 +26,7 @@ export function deploymentEnvironment(env: Environment, purpose: 'runtime' | 'ad
   if (!isAbsolute(env.LMS_RUNTIME_DIR!)) fail('LMS_RUNTIME_DIR must be an absolute path outside the checkout.');
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/.test(env.SUPABASE_STORAGE_BUCKET!)) fail('SUPABASE_STORAGE_BUCKET must be a simple bucket name.');
   if (env.SUPABASE_ANON_KEY!.startsWith('sb_secret_')) fail('SUPABASE_ANON_KEY must not contain a secret server key.');
+  if (!['', 'off', 'required'].includes(env.LMS_ADMIN_MFA || '')) fail('LMS_ADMIN_MFA must be off or required.');
   return { origin, database, projectRef: expectedProject };
 }
 
