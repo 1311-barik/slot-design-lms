@@ -14,6 +14,8 @@ const admin = '10000000-0000-4000-8000-000000000004';
 const seeded = (n: number) => `20000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const text = (value: string) => ({ text: value, files: [], images: [] });
 after(() => sql.end());
+// 14:00 UTC через заданное число дней: тесты не зависят от календарной даты запуска.
+const inDays = (days: number) => { const d = new Date(Date.now() + days * 86_400_000); d.setUTCHours(14, 0, 0, 0); return d; };
 
 // Подставной провайдер: запоминает письма, исход задаётся тестом.
 function fake(outcome: () => Outcome = () => ({ ok: true, providerId: 'test' })) {
@@ -126,25 +128,27 @@ test('a self-assessment notifies the expert as received; a course question goes 
 });
 
 test('session reminders 24 h and 1 h before; late runs are missed; a move cancels old reminders and announces the new time', async () => {
-  const id = randomUUID(); const starts = new Date('2027-01-17T14:00:00Z');
+  // Участники соседних тестов с доступом на 30 дней иначе попадают в рассылку, когда дата занятия близко.
+  await sql`update lms.profiles set access_ends_at=now() where role='participant' and id not in (${learner},${other})`;
+  const id = randomUUID(); const starts = inDays(16);
   const saved = await command(admin, 'session.save', { id, expectedRevision: 0, module: 2, title: 'Mail test session', startsAt: starts.toISOString(), endsAt: null, joinUrl: 'https://example.test/join', recordingUrl: '', recordingPublished: false });
   const mail = fake();
   await drain(new Date(starts.getTime() - 24 * 3_600_000 + 5 * 60_000), mail.provider);
   const tomorrow = mail.sent.filter(m => m.subject === 'Tomorrow: Mail test session');
   assert.deepEqual(tomorrow.map(m => m.to).sort(), ['alex@example.test', 'sam@example.test']);
-  assert.match(tomorrow[0].text, /Sunday 17 January.*15:00 CET/);
+  assert.ok(tomorrow[0].text.includes(when(starts.toISOString(), null).split('.')[0]), 'the letter states the session date and time');
   assert.match(tomorrow[0].text, /https:\/\/example\.test\/join/);
   // Обработчик стоял 40 минут: напоминание за час не отправляется, а помечается пропущенным.
   await drain(new Date(starts.getTime() - 3_600_000 + 40 * 60_000), mail.provider);
   assert.ok(!mail.sent.some(m => m.subject === 'In one hour: Mail test session'));
   assert.ok((await byKey(`session.reminder:${id}:%:1h:%`)).every(n => n.status === 'missed'));
   // Перенос: запланированное, но не отправленное напоминание отменяется при проверке.
-  const moved = new Date('2027-01-24T14:00:00Z');
+  const moved = inDays(23);
   await plan(new Date(moved.getTime() - 7 * 24 * 3_600_000 - 1));
   const id2 = randomUUID();
   const s2 = await command(admin, 'session.save', { id: id2, expectedRevision: 0, module: 2, title: 'Movable session', startsAt: moved.toISOString(), endsAt: null, joinUrl: '', recordingUrl: '', recordingPublished: false });
   await plan(new Date(moved.getTime() - 24 * 3_600_000 + 60_000));
-  await command(admin, 'session.save', { id: id2, expectedRevision: s2.revision, module: 2, title: 'Movable session', startsAt: '2027-01-31T14:00:00.000Z', endsAt: null, joinUrl: '', recordingUrl: '', recordingPublished: false });
+  await command(admin, 'session.save', { id: id2, expectedRevision: s2.revision, module: 2, title: 'Movable session', startsAt: inDays(30).toISOString(), endsAt: null, joinUrl: '', recordingUrl: '', recordingPublished: false });
   const later = fake();
   await drain(new Date(moved.getTime() - 24 * 3_600_000 + 2 * 60_000), later.provider);
   assert.ok(!later.sent.some(m => m.subject === 'Tomorrow: Movable session'));
@@ -155,7 +159,7 @@ test('session reminders 24 h and 1 h before; late runs are missed; a move cancel
 });
 
 test('publishing homework does not create the retired 24-hour email reminder', async () => {
-  const due = new Date('2027-01-20T14:00:00Z');
+  const due = inDays(19);
   await command(admin, 'assignment.schedule', { assignmentId: seeded(6), published: true, opensAt: null, dueAt: due.toISOString(), reviewDueAt: null, latePolicy: 'allow_mark' });
   const now = new Date(due.getTime() - 24 * 3_600_000 + 60_000);
   await plan(now);
