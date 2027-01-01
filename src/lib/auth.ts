@@ -8,6 +8,8 @@ import { config } from './config';
 import { earlyCommencement } from './early-commencement';
 import { createAccessLink, withAccessLink } from './access-links';
 import { serviceClient } from './supabase-admin';
+import { rateLimit, withinLimit } from './rate-limit';
+import { isLeakedPassword } from './leaked-password';
 
 const hash = (s: string) => createHash('sha256').update(s).digest('hex');
 const derive = promisify(scrypt) as (password: string, salt: Buffer, length: number) => Promise<Buffer>;
@@ -19,19 +21,15 @@ async function supabase() {
     cookies: { getAll: () => jar.getAll(), setAll: values => values.forEach(({ name, value, options }) => jar.set(name, value, { ...options, httpOnly: true, sameSite: 'lax', secure: new URL(config().origin).protocol === 'https:' })) },
   });
 }
-export async function rateLimit(key: string, limit: number) {
-  const [row] = await sql`insert into lms.rate_limits(key) values(${hash(key)}) on conflict(key) do update set hits=case when lms.rate_limits.window_at<now()-interval '15 minutes' then 1 else lms.rate_limits.hits+1 end,window_at=case when lms.rate_limits.window_at<now()-interval '15 minutes' then now() else lms.rate_limits.window_at end returning hits`;
-  if (row.hits > limit) throw new AppError('rate_limit', 'Too many attempts. Try again in 15 minutes.', 429);
-}
 // Первый вход фиксируется один раз; событие для письма администраторам — в той же операции.
 async function activate(db: typeof sql | Tx, id: string) {
   await db`with first as (update lms.profiles set activated_at=now() where id=${id} and activated_at is null and revoked_at is null and access_ends_at>now() returning id)
     insert into lms.outbox(kind,aggregate_id) select 'participant.activated', id from first on conflict do nothing`;
 }
-export async function requestLink(email: string) {
+export async function requestLink(email: string, network = 'local') {
   const cfg = config();
   email = email.toLowerCase();
-  await rateLimit(`email:${email}`, 6);
+  await rateLimit(`email:${email}:${network}`, 6);
   const [profile] = await sql`select id,role,revoked_at,access_ends_at from lms.profiles where email=${email}`;
   const generic = { message: 'If you have course access, a personal sign-in link is on its way. Keep it private.' };
   if (!profile || profile.revoked_at || new Date(profile.access_ends_at) <= new Date()) return generic;
@@ -42,6 +40,9 @@ export async function requestLink(email: string) {
     await sql`insert into lms.dev_tokens(hash,profile_id,expires_at) values(${hash(token)},${profile.id},now()+interval '15 minutes')`;
     return { ...generic, localLink: `${cfg.origin}/#token=${token}`, localEmail: email };
   }
+  // Общий предел писем на адрес: чужие запросы не засыпают ящик. Ответ прежний — недавние письма уже отправлены,
+  // и отказ 429 здесь позволил бы постороннему лишить человека запасного входа.
+  if (!await withinLimit(`email-sent:${email}`, 3)) return generic;
   // Повторный вход и восстановление идут через тот же корпоративный SMTP, что и первое приглашение.
   // Ссылка создаётся перед отправкой; открытый секрет не хранится в очереди и не раскрывается через API.
   const lifetime=profile.role==='participant' ? 'This link has no time limit while your course access is active and can be used again.' : 'This team sign-in link works once and expires soon.';
@@ -141,6 +142,8 @@ export async function acceptEarlyCommencement(user: string, version: string) {
 export async function setPassword(user: string, password: string, consent?: { version: string }) {
   checkPassword(password);
   if (consent) checkConsentVersion(consent.version);
+  // До транзакции: внешний запрос не должен удерживать блокировку профиля.
+  if (config().mode === 'supabase' && await isLeakedPassword(password)) throw new AppError('weak_password', 'This password has appeared in a known data breach. Choose a different one.', 422, ['password']);
   await sql.begin(async tx => {
     await tx`select pg_advisory_xact_lock(hashtextextended(${user},0))`;
     const [profile] = await tx`select * from lms.profiles where id=${user} and activated_at is not null and revoked_at is null and access_ends_at>now() for update`;
@@ -165,9 +168,12 @@ export async function setPassword(user: string, password: string, consent?: { ve
   });
 }
 // Ответ один для неизвестного адреса и неверного пароля: не раскрываем, есть ли аккаунт.
-export async function passwordLogin(email: string, password: string) {
+export async function passwordLogin(email: string, password: string, network = 'local') {
   email = email.trim().toLowerCase();
-  await rateLimit(`password:${email}`, 10);
+  // Основной лимит — на пару «адрес + сеть»: чужие попытки не блокируют владельца аккаунта.
+  // Общий предел сдерживает подбор с многих сетей; одна сеть добавляет в него не больше 10 попыток.
+  await rateLimit(`password:${email}:${network}`, 10);
+  await rateLimit(`password-all:${email}`, 100);
   const wrong = () => new AppError('wrong_password', 'Email or password is incorrect.', 401);
   const [profile] = await sql`select * from lms.profiles where email=${email}`;
   if (config().mode === 'local') {

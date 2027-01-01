@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { acceptEarlyCommencement, actor, exchange, exchangeAccessLink, logout, passwordLogin, rateLimit, requestLink, setPassword } from '@/lib/auth';
+import { acceptEarlyCommencement, actor, exchange, exchangeAccessLink, logout, passwordLogin, requestLink, setPassword } from '@/lib/auth';
+import { clientNetwork, rateLimit } from '@/lib/rate-limit';
 import { command, isAdmin, readWorkspace } from '@/lib/service';
 import { runMail } from '@/lib/mail';
 import { ensureAuthUser } from '@/lib/supabase-admin';
@@ -45,6 +46,7 @@ async function handle(request: Request, context: Context) {
   const params = new URL(request.url).searchParams;
   const preview = ['student', 'expert'].includes(params.get('preview') || '');
   if (preview && request.method !== 'GET') throw new AppError('preview_read_only', 'Preview is read-only. Return to your own account to make changes.', 403);
+  const network = clientNetwork(request.headers.get('x-real-ip'));
   if (request.method === 'GET') {
     if (path === 'config') return response({ local: cfg.mode === 'local' });
     const authenticated = await actor();
@@ -111,11 +113,11 @@ async function handle(request: Request, context: Context) {
     catch (error) { if (error instanceof AppError) throw error; throw new AppError('invalid_json', 'This request could not be read.'); }
     if (path === 'auth/link') {
       const { email } = z.object({ email: z.email().max(254) }).strict().parse(data);
-      await rateLimit(`sign-in:${request.headers.get('x-real-ip') || 'local'}`, 50);
-      return response(await requestLink(email), 202);
+      await rateLimit(`sign-in:${network}`, 50);
+      return response(await requestLink(email, network), 202);
     }
     if (path === 'auth/exchange') {
-      await rateLimit(`exchange:${request.headers.get('x-real-ip') || 'local'}`, 50);
+      await rateLimit(`exchange:${network}`, 50);
       const link = z.union([z.object({ accessToken: z.string().max(128) }).strict(), z.object({ token: z.string() }).strict(), z.object({ code: z.string(), flowId: z.string().max(200).optional() }).strict()]).parse(data);
       if ('accessToken' in link) await exchangeAccessLink(link.accessToken);
       else await exchange('token' in link ? link.token : null, 'code' in link ? link.code : null, 'code' in link ? link.flowId : undefined);
@@ -123,8 +125,8 @@ async function handle(request: Request, context: Context) {
     }
     if (path === 'auth/password-login') {
       const login = z.object({ email: z.email().max(254), password: z.string().max(200) }).strict().parse(data);
-      await rateLimit(`password-ip:${request.headers.get('x-real-ip') || 'local'}`, 50);
-      await passwordLogin(login.email, login.password); return response({ ok: true });
+      await rateLimit(`password-ip:${network}`, 50);
+      await passwordLogin(login.email, login.password, network); return response({ ok: true });
     }
     if (path === 'auth/logout') { await logout(); return response({ ok: true }); }
     if (path === 'auth/password') {
