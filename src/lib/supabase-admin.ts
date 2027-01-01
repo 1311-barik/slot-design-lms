@@ -24,3 +24,15 @@ export async function ensureAuthUser(email: string): Promise<string> {
   }
   throw new AppError('auth_provisioning', 'The sign-in account could not be found. Try again shortly.', 503);
 }
+
+// Снимает все устройства второго фактора. Только для служебного скрипта сброса.
+export async function removeSecondFactors(userId: string): Promise<number> {
+  const { mfa } = serviceClient().auth.admin;
+  const { data, error } = await mfa.listFactors({ userId });
+  if (error) throw new Error(`Devices could not be read: ${error.code || 'unknown'}`);
+  for (const factor of data.factors) {
+    const removed = await mfa.deleteFactor({ userId, id: factor.id });
+    if (removed.error) throw new Error(`A device could not be removed: ${removed.error.code || 'unknown'}`);
+  }
+  return data.factors.length;
+}

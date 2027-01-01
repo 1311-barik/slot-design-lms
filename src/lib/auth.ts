@@ -26,6 +26,7 @@ async function activate(db: typeof sql | Tx, id: string) {
   await db`with first as (update lms.profiles set activated_at=now() where id=${id} and activated_at is null and revoked_at is null and access_ends_at>now() returning id)
     insert into lms.outbox(kind,aggregate_id) select 'participant.activated', id from first on conflict do nothing`;
 }
+export { supabase as sessionClient };
 export async function requestLink(email: string, network = 'local') {
   const cfg = config();
   email = email.toLowerCase();
@@ -158,6 +159,8 @@ export async function setPassword(user: string, password: string, consent?: { ve
       // Auth и PostgreSQL — разные сервисы: после сбоя записи допускаем повтор первого сохранения того же пароля.
       if (error && !(error.code === 'same_password' && (!profile.password_set_at || (consent && existing)))) throw error.code === 'weak_password' ? new AppError('weak_password', 'Choose a stronger password.', 422, ['password'])
         : error.code === 'same_password' ? new AppError('same_password', 'Choose a password different from the current one.', 422, ['password'])
+        // Supabase требует второй фактор для смены пароля, если устройство уже подключено.
+        : error.code === 'insufficient_aal' ? secondFactorNeeded()
         : new AppError('password_unavailable', 'The password could not be saved. Sign in again and retry.', 503);
     }
     // Первое создание пароля — событие для администраторов; смена пароля писем не создаёт.
@@ -192,20 +195,40 @@ export async function passwordLogin(email: string, password: string, network = '
   await activate(sql, profile.id);
   if (config().mode === 'local') await startLocalSession(profile.id);
 }
-export async function actor() {
-  const cfg = config();
-  if (cfg.mode === 'local') {
+export type Identity = { id: string; strong: boolean; devices: { id: string; name: string; addedAt: string }[]; unfinished: string[] };
+const signedOut = () => new AppError('unauthenticated', 'Your session ended. Sign in again to continue.', 401);
+export const secondFactorNeeded = () => new AppError('mfa_required', 'Enter the code from your authenticator app to continue.', 403);
+
+// Только личность и уровень сессии. Для доступа к данным использовать actor(): он проверяет второй фактор.
+export async function identity(): Promise<Identity> {
+  if (config().mode === 'local') {
     const session = (await cookies()).get(cookieName)?.value;
-    if (session) {
-      const [row] = await sql`select profile_id from lms.dev_sessions where hash=${hash(session)} and expires_at>now()`;
-      if (row) return row.profile_id as string;
-    }
-  } else {
-    const client = await supabase();
-    const { data, error } = await client.auth.getUser();
-    if (!error && data.user) return data.user.id;
+    const [row] = session ? await sql`select profile_id from lms.dev_sessions where hash=${hash(session)} and expires_at>now()` : [];
+    if (!row) throw signedOut();
+    return { id: row.profile_id, strong: false, devices: [], unfinished: [] };
   }
-  throw new AppError('unauthenticated', 'Your session ended. Sign in again to continue.', 401);
+  const client = await supabase();
+  const token = (await client.auth.getSession()).data.session?.access_token;
+  if (!token) throw signedOut();
+  // Supabase проверяет именно этот токен; только после этого можно верить его полю aal.
+  const { data, error } = await client.auth.getUser(token);
+  if (error || !data.user) throw signedOut();
+  const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString()) as { aal?: string };
+  const factors = (data.user.factors || []).filter(f => f.factor_type === 'totp');
+  return {
+    id: data.user.id, strong: claims.aal === 'aal2',
+    devices: factors.filter(f => f.status === 'verified').map(f => ({ id: f.id, name: f.friendly_name || 'Authenticator', addedAt: f.created_at })),
+    unfinished: factors.filter(f => f.status !== 'verified').map(f => f.id),
+  };
+}
+// Единая точка входа защищённых запросов: новый адрес API получает проверку второго фактора автоматически.
+export async function actor() {
+  const person = await identity();
+  if (config().adminMfa && !person.strong) {
+    const [profile] = await sql`select role from lms.profiles where id=${person.id}`;
+    if (profile?.role === 'admin') throw person.devices.length ? secondFactorNeeded() : new AppError('mfa_setup_required', 'Set up two-step sign-in to continue.', 403);
+  }
+  return person.id;
 }
 export async function logout() {
   if (config().mode === 'local') {

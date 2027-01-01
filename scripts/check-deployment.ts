@@ -24,6 +24,7 @@ try {
   const probe = await fetch(`${process.env.SUPABASE_URL}/rest/v1/profiles?select=id&limit=0`, { headers: { apikey: process.env.SUPABASE_ANON_KEY!, 'Accept-Profile': 'lms' }, signal: AbortSignal.timeout(15000) });
   const body = await probe.json().catch(() => ({}));
   requireCheck(probe.status === 406 && body.code === 'PGRST106', 'lms schema excluded from Data API');
+  console.log(`Administrator two-step sign-in: ${process.env.LMS_ADMIN_MFA || 'off'}`);
   const queue = await database`select status,count(*)::int as count from lms.notifications where status in ('pending','sending') group by status`;
   console.log('Mail queue counts:', JSON.stringify(queue));
   console.log(`Configuration ready for ${target.origin.origin}. No mail sent and no user data changed. Complete HTTPS and real sign-in checks separately.`);

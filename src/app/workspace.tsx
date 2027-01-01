@@ -14,11 +14,16 @@ type JournalFilter = { module: string; assignment: string; status: string; revie
 const currentSearch = () => typeof location === 'undefined' ? '' : location.search;
 const apiUrl = (path: string) => studentPreviewUrl(`/api/v1/${path}`, currentSearch(), true);
 class RequestError extends Error { constructor(message: string, public code: string, public fields: string[] = []) { super(message); } }
+// Сервер может запросить второй фактор в ответ на любое действие; экран кода открывается поверх, текст остаётся на месте.
+type Gate = '' | 'mfa_required' | 'mfa_setup_required';
+const isGate = (code: string): code is Gate => code === 'mfa_required' || code === 'mfa_setup_required';
+const announceGate = (code: string) => { if (isGate(code)) window.dispatchEvent(new CustomEvent('lms-second-factor', { detail: code })); };
 async function api(path: string, body?: unknown) {
   let result: Response;
   try { result = await fetch(apiUrl(path), { method: body === undefined ? 'GET' : 'POST', credentials: 'same-origin', headers: body instanceof FormData ? undefined : { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : body instanceof FormData ? body : JSON.stringify(body) }); }
   catch { throw new RequestError('Connection lost. Your text is still here. Reconnect and try again.', 'network'); }
   const data = await result.json();
+  if (!result.ok) announceGate(data.code);
   if (!result.ok) throw new RequestError(data.message || 'Something went wrong. Try again.', data.code, data.field_errors);
   return data;
 }
@@ -124,6 +129,7 @@ function ReauthDialog({ local, onSuccess }: { local: boolean; onSuccess: () => v
 
 export default function Workspace() {
   const [workspace, setData] = useState<Data | null>(null); const [local, setLocal] = useState(false); const [loading, setLoading] = useState(true); const [error, setError] = useState(''); const [module, setModule] = useState(1); const [reauth, setReauth] = useState(false); const [activeReview, setActiveReview] = useState(''); const [dirty, setDirty] = useState(false); const [staffTab, setStaffTab] = useState<Tab>('main'); const [account, setAccount] = useState(false); const [feedback, setFeedback] = useState(false);
+  const [gate, setGate] = useState<Gate>('');
   const [studentView, setStudentView] = useState(false);
   const [expertView, setExpertView] = useState(false);
   const [queueFilter, setQueueFilter] = useState<QueueFilter>({ assignment: '', status: 'waiting', overdue: false }); const [journalFilter, setJournalFilter] = useState<JournalFilter>({ module: '', assignment: '', status: '', reviewer: '', late: false });
@@ -166,14 +172,18 @@ export default function Workspace() {
         setExpertView(expertViewRequested(loadedSearch.current));
         setModule(moduleFromUrl());
       }
-      if ((e as RequestError).code === 'unauthenticated') setReauth(true);
+      if ((e as RequestError).code === 'unauthenticated') { setGate(''); setReauth(true); }
+      else if (isGate((e as RequestError).code)) setReauth(false);
       else setError((e as Error).message);
     } finally {
       if (version === loadVersion.current) setLoading(false);
     }
   }, []);
+  // Экран кода закрывает только верный код: фоновое обновление при возврате из приложения с кодами его не трогает.
+  const passed = useCallback(async () => { await load(); setGate(''); }, [load]);
   const current = useRef({ module, dirty, studentView, expertView, participant: workspace?.preview?.expertId || workspace?.preview?.participantId }); current.current = { module, dirty, studentView, expertView, participant: workspace?.preview?.expertId || workspace?.preview?.participantId };
   useEffect(() => { api('config').then(r => setLocal(r.local)).catch(e => setError(e.message)); setModule(moduleFromUrl()); setStudentView(studentViewRequested(location.search)); setExpertView(expertViewRequested(location.search)); void load(); }, [load]);
+  useEffect(() => { const open = (e: Event) => setGate((e as CustomEvent<Gate>).detail); window.addEventListener('lms-second-factor', open); return () => window.removeEventListener('lms-second-factor', open); }, []);
   useEffect(() => { const listener = (e: BeforeUnloadEvent) => { if (dirty) { e.preventDefault(); e.returnValue = ''; } }; window.addEventListener('beforeunload', listener); return () => window.removeEventListener('beforeunload', listener); }, [dirty]);
   useEffect(() => {
     // Back/Forward меняют модуль так же, как меню: несохранённый текст требует подтверждения.
@@ -196,6 +206,7 @@ export default function Workspace() {
   const data = workspace;
   async function choosePreviewTarget(id: string) { if (dirty && !confirm('Discard unsaved text and change the preview?')) return; const url = new URL(location.href); url.searchParams.set(expertPreview ? 'expert' : 'student', id); history.pushState(null, '', url.pathname + url.search); setActiveReview(''); setAccount(false); setFeedback(false); setDirty(false); setLoading(true); await load(); }
   if (loading) return <div className="loading" role="status">Opening your workspace…</div>;
+  if (!data && gate) return <div className="first-password"><SecondFactor key={gate} setup={gate === 'mfa_setup_required'} done={passed}/></div>;
   if (!data) return <>{error && <div className="startup-error"><ErrorBox error={error}/><button onClick={load}>Try again</button>{previewRequested(currentSearch()) && <button className="secondary" onClick={() => { const url = new URL(location.href); url.searchParams.delete('view'); url.searchParams.delete('student'); url.searchParams.delete('expert'); location.assign(url.pathname + url.search); }}>Back to my workspace</button>}</div>}<SignIn local={local} onSuccess={load}/></>;
   if (!preview && data.me.role === 'participant' && data.consentRequired) return <div className="first-password consent-gate"><p className="small">Signed in as <strong>{data.me.name}</strong></p><AccountConsent refresh={load} onAuth={() => setReauth(true)}/><button className="text-button" onClick={async () => { await api('auth/logout', {}); location.reload(); }}>Sign out</button>{reauth && <ReauthDialog local={local} onSuccess={load}/>}</div>;
   if (!preview && data.me.role === 'participant' && !data.me.password_set_at) return <div className="first-password"><PasswordPrompt refresh={load} onAuth={() => setReauth(true)} done={() => { setModule(0); history.replaceState(null, '', urlFor(0)); }}/>{reauth && <ReauthDialog local={local} onSuccess={load}/>}</div>;
@@ -251,6 +262,7 @@ export default function Workspace() {
       </>}
       <footer className="footer">Slot Design · From idea to release<span>Course times: CET · Europe/Berlin</span></footer>
     </main></div>{reauth && <ReauthDialog local={local} onSuccess={load}/>}
+    {gate && <SecondFactorDialog key={gate} setup={gate === 'mfa_setup_required'} done={passed}/>}
     {account && <Modal label="Account" close={() => setAccount(false)}><fieldset className="preview-fields" disabled={preview}><AccountPanel data={data} refresh={load} onAuth={auth}/></fieldset></Modal>}
     {feedback && <Modal label="Course feedback" close={() => setFeedback(false)}><fieldset className="preview-fields" disabled={preview}><FeedbackForm data={data} module={module === PROJECT ? null : module} refresh={load} onAuth={auth}/></fieldset></Modal>}</>;
 }
@@ -730,13 +742,52 @@ function AccountConsent({ refresh, onAuth }: { refresh: () => Promise<void>; onA
 function PasswordForm({ refresh, onAuth, done, submitLabel }: { refresh: () => Promise<void>; onAuth: () => void; done?: () => void; submitLabel: string }) {
   const [password,setPassword] = useState(''); const [repeat,setRepeat] = useState(''); const [shown,setShown] = useState(false);
   const [local,setLocal] = useState(''); const [busy,setBusy] = useState(false);
-  return <form onSubmit={async e => { e.preventDefault(); if (busy) return; setLocal(''); if (password !== repeat) { setLocal('The passwords do not match.'); return; } setBusy(true); let r: Response; try { r = await fetch(apiUrl('auth/password'), { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password }) }); } catch { setBusy(false); setLocal('Connection lost. Your password was not saved; try again.'); return; } const body = await r.json().catch(() => ({})); setBusy(false); if (!r.ok) { if (body.code === 'unauthenticated') onAuth(); setLocal(body.message || 'The password could not be saved.'); return; } setPassword(''); setRepeat(''); setLocal(''); await refresh(); done?.(); }}>
+  return <form onSubmit={async e => { e.preventDefault(); if (busy) return; setLocal(''); if (password !== repeat) { setLocal('The passwords do not match.'); return; } setBusy(true); let r: Response; try { r = await fetch(apiUrl('auth/password'), { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password }) }); } catch { setBusy(false); setLocal('Connection lost. Your password was not saved; try again.'); return; } const body = await r.json().catch(() => ({})); setBusy(false); if (!r.ok) { if (body.code === 'unauthenticated') onAuth(); announceGate(body.code); setLocal(body.message || 'The password could not be saved.'); return; } setPassword(''); setRepeat(''); setLocal(''); await refresh(); done?.(); }}>
     <label htmlFor="new-password">New password</label><input id="new-password" type={shown ? 'text' : 'password'} autoComplete="new-password" minLength={8} maxLength={72} value={password} onChange={e => setPassword(e.target.value)} required aria-describedby="password-rules"/>
     <p id="password-rules" className="muted small">At least 8 characters. A short phrase is easier to remember than random symbols.</p>
     <label htmlFor="repeat-password">Repeat the password</label><input id="repeat-password" type={shown ? 'text' : 'password'} autoComplete="new-password" value={repeat} onChange={e => setRepeat(e.target.value)} required/>
     <label className="choice"><input type="checkbox" checked={shown} onChange={e => setShown(e.target.checked)}/>Show password</label>
     <button disabled={busy}>{busy ? 'Saving…' : submitLabel}</button><ErrorBox error={local}/>
   </form>;
+}
+function CodeField({ deviceId, label, done }: { deviceId?: string; label: string; done: () => void | Promise<void> }) {
+  const [code,setCode] = useState(''); const [error,setError] = useState(''); const [busy,setBusy] = useState(false);
+  return <form onSubmit={async e => { e.preventDefault(); if (busy) return; setBusy(true); setError(''); try { await api('auth/mfa/verify', { code, ...(deviceId ? { deviceId } : {}) }); await done(); } catch (err) { setError((err as Error).message); setCode(''); } finally { setBusy(false); } }}>
+    <label htmlFor="mfa-code">6-digit code</label><input id="mfa-code" className="code-input" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9 ]*" maxLength={7} value={code} onChange={e => setCode(e.target.value)} required autoFocus/>
+    <button className="full" disabled={busy || code.replace(/\D/g, '').length !== 6}>{busy ? 'Checking…' : label}</button><ErrorBox error={error}/>
+  </form>;
+}
+function DeviceSetup({ done }: { done: () => void | Promise<void> }) {
+  const [device,setDevice] = useState<{ deviceId: string; qr: string; secret: string } | null>(null); const [error,setError] = useState(''); const [busy,setBusy] = useState(false);
+  async function start() { setBusy(true); setError(''); try { setDevice(await api('auth/mfa/start', {})); } catch (e) { setError((e as Error).message); } finally { setBusy(false); } }
+  if (!device) return <><button type="button" disabled={busy} onClick={start}>{busy ? 'Preparing…' : 'Show QR code'}</button><ErrorBox error={error}/></>;
+  return <div className="device-setup"><ol><li>Open an authenticator app, such as Google Authenticator or 1Password.</li><li>Scan the QR code.</li><li>Enter the code the app shows.</li></ol>
+    <img src={device.qr} alt="QR code for your authenticator app" width={200} height={200}/>
+    <details><summary>Cannot scan the code?</summary><p className="small">Enter this key in the app:</p><code className="device-key">{device.secret}</code></details>
+    <CodeField deviceId={device.deviceId} label="Connect device" done={done}/></div>;
+}
+function SecondFactor({ setup, done }: { setup: boolean; done: () => void | Promise<void> }) {
+  return <section className="admin-card password-prompt"><p className="eyebrow">TWO-STEP SIGN-IN</p>{setup
+    ? <><h1>Protect your administrator account</h1><p className="muted small">Your account opens participants’ work and personal data, so it needs a second step. Connect your phone once; after that you enter a code when you sign in.</p><DeviceSetup done={done}/></>
+    : <><h1>Enter your code</h1><p className="muted small">Open your authenticator app and enter the current code for Slot Design LMS. A code from your spare device works too.</p><CodeField label="Continue" done={done}/><p className="muted small">Lost all your devices? Ask the person who runs the LMS server to reset two-step sign-in.</p></>}
+    <button type="button" className="text-button" onClick={async () => { await api('auth/logout', {}).catch(() => {}); location.reload(); }}>Sign out</button></section>;
+}
+function SecondFactorDialog(props: { setup: boolean; done: () => void | Promise<void> }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => { const element = dialog.current; element?.showModal(); return () => element?.close(); }, []);
+  return <dialog ref={dialog} className="reauth-dialog factor-dialog" aria-label="Two-step sign-in" onCancel={e => e.preventDefault()}><SecondFactor {...props}/></dialog>;
+}
+function SecondFactorSettings() {
+  const [status,setStatus] = useState<{ available: boolean; required: boolean; devices: { id: string; name: string; addedAt: string }[] } | null>(null); const [adding,setAdding] = useState(false); const [error,setError] = useState(''); const [busy,setBusy] = useState(false);
+  const refresh = useCallback(async () => { try { setStatus(await api('auth/mfa')); setError(''); } catch (e) { setError((e as Error).message); } }, []);
+  useEffect(() => { void refresh(); }, [refresh]);
+  if (!status) return <ErrorBox error={error}/>;
+  if (!status.available) return null;
+  async function remove(id: string, name: string) { if (!confirm(`Remove ${name}? Its codes will stop working.`)) return; setBusy(true); setError(''); try { await api('auth/mfa/remove', { deviceId: id }); await refresh(); } catch (e) { setError((e as Error).message); } finally { setBusy(false); } }
+  return <div><h3>Two-step sign-in</h3>
+    {status.devices.length ? <ul className="device-list">{status.devices.map(d => <li key={d.id}><span><strong>{d.name}</strong><br/><span className="muted small">Connected {date(d.addedAt)}</span></span>{(!status.required || status.devices.length > 1) && <button type="button" className="secondary small-button" disabled={busy} onClick={() => remove(d.id, d.name)}>Remove</button>}</li>)}</ul> : <p className="muted small">Not set up. Connect an authenticator app to protect participants’ work and data.</p>}
+    {adding ? <DeviceSetup done={async () => { setAdding(false); await refresh(); }}/> : status.devices.length < 2 && <><button type="button" className="secondary" onClick={() => setAdding(true)}>{status.devices.length ? 'Connect a spare device' : 'Set up two-step sign-in'}</button>{status.devices.length === 1 && <p className="muted small">A spare device lets you sign in if you lose the first one.</p>}</>}
+    <ErrorBox error={error}/></div>;
 }
 function PasswordPrompt({ refresh, onAuth, done }: { refresh: () => Promise<void>; onAuth: () => void; done: () => void }) {
   return <section className="admin-card password-prompt"><p className="eyebrow">FIRST SIGN-IN</p><h1>Create your password</h1><p className="muted small">Create a password to open Module 0. Next time, sign in with your email and password. You can still request an email link if you forget it.</p><PasswordForm refresh={refresh} onAuth={onAuth} done={done} submitLabel="Save password and open Module 0"/></section>;
@@ -747,6 +798,7 @@ function AccountPanel({ data, refresh, onAuth }: { data: Data; refresh: () => Pr
     <h3>{data.me.password_set_at ? 'Change password' : 'Create a password'}</h3>{data.me.password_set_at && <p className="muted small">Password set {date(data.me.password_set_at)}.</p>}
     {saved && <p role="status" className="small">Password saved.</p>}
     <PasswordForm refresh={refresh} onAuth={onAuth} done={() => setSaved(true)} submitLabel={data.me.password_set_at ? 'Change password' : 'Save password'}/>
+    {data.me.role === 'admin' && !data.preview && <><hr/><SecondFactorSettings/></>}
     <hr/><TimeZone data={data} refresh={refresh} onAuth={onAuth}/></div>;
 }
 

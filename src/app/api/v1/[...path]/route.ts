@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { acceptEarlyCommencement, actor, exchange, exchangeAccessLink, logout, passwordLogin, requestLink, setPassword } from '@/lib/auth';
 import { clientNetwork, rateLimit } from '@/lib/rate-limit';
+import { confirmCode, removeDevice, secondFactorStatus, startDevice } from '@/lib/second-factor';
 import { command, isAdmin, readWorkspace } from '@/lib/service';
 import { runMail } from '@/lib/mail';
 import { ensureAuthUser } from '@/lib/supabase-admin';
@@ -49,6 +50,7 @@ async function handle(request: Request, context: Context) {
   const network = clientNetwork(request.headers.get('x-real-ip'));
   if (request.method === 'GET') {
     if (path === 'config') return response({ local: cfg.mode === 'local' });
+    if (path === 'auth/mfa') return response(await secondFactorStatus());
     const authenticated = await actor();
     const previewContext = params.get('preview') === 'expert' ? await expertPreviewTarget(authenticated, params.get('expert')) : preview ? await studentPreviewTarget(authenticated, params.get('student')) : null;
     const user = previewContext ? ('expertId' in previewContext ? previewContext.expertId : previewContext.participantId) : authenticated;
@@ -129,6 +131,13 @@ async function handle(request: Request, context: Context) {
       await passwordLogin(login.email, login.password, network); return response({ ok: true });
     }
     if (path === 'auth/logout') { await logout(); return response({ ok: true }); }
+    // До actor(): эти запросы и есть прохождение второго фактора; права администратора они проверяют сами.
+    if (path === 'auth/mfa/start') return response(await startDevice());
+    if (path === 'auth/mfa/verify') {
+      const input = z.object({ code: z.string().max(20).transform(v => v.replace(/\s/g, '')).refine(v => /^\d{6}$/.test(v), 'Enter the 6-digit code.'), deviceId: z.uuid().optional() }).strict().parse(data);
+      return response(await confirmCode(input.code, network, input.deviceId));
+    }
+    if (path === 'auth/mfa/remove') return response(await removeDevice(z.object({ deviceId: z.uuid() }).strict().parse(data).deviceId));
     if (path === 'auth/password') {
       const user = await actor();
       const input = z.object({ password: z.string().max(200), earlyCommencementConsent: z.boolean().optional(), consentVersion: z.string().max(100).optional() }).strict().parse(data);
